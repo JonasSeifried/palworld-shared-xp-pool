@@ -188,8 +188,8 @@ anything is paid. Pause first, or the mod's own payouts are in the readings.
 
 `probe.lua` is a third of the mod's code and none of it runs in a normal
 session, so it is not loaded unless `debug_keys` or `probe_only` is set. Of the
-854 lines of code here, 234 are that file; the mod proper is 620, of which 287
-is reaching into Palworld through UE4SS reflection, 233 is the rule itself and
+852 lines of code here, 234 are that file; the mod proper is 618, of which 284
+is reaching into Palworld through UE4SS reflection, 234 is the rule itself and
 29 is getting onto the game thread.
 
 Everything that touches the game runs on the game thread (`later.lua`). The

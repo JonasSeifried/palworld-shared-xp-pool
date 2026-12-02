@@ -137,7 +137,11 @@ local function read(connected)
                 tostring(total), tostring(last_seen[key])))
         else
             -- Not until the reading has held for a while: see JOIN_SETTLE_TICKS.
+            -- Held means unchanged. A placeholder that is replaced by the real
+            -- total starts the wait again rather than being trusted because it
+            -- happened to last long enough.
             local n = (sightings[key] or 0) + 1
+            if n <= JOIN_SETTLE_TICKS and last_seen[key] ~= total then n = 1 end
             sightings[key] = n
             if n == 1 and config.verbose then
                 print(string.format(

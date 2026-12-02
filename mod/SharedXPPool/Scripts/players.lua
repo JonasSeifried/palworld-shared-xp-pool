@@ -431,10 +431,6 @@ function players.grant(character, amount)
         return true
     end
 
-    if outcome == "unavailable" then
-        return false
-    end
-
     if precise_works == nil then
         precise_works = false
         print("[SharedXPPool] AddExpValue_forPlayerParty_Server does not work on this"

@@ -268,6 +268,26 @@ test("a player is not paid on the first tick they are seen", function()
     assert_equal(joiner._exp, 5000, "brought up once it has held")
 end)
 
+test("a placeholder that outlasts the join wait is not trusted", function()
+    -- A slow load can read 0 for longer than the wait. What has to hold is the
+    -- reading, not merely the player: when the real total replaces it, the
+    -- wait starts again, or the joiner is paid toward the top from 0 and then
+    -- their real total lands on top of what they were given.
+    local state = fake.reset({ "P1" })
+    state.players[1]._exp = 5000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    settle(pool)
+
+    local joiner = fake.add_player("Joiner", 0, 1)
+    for _ = 1, pool.JOIN_SETTLE_TICKS - 1 do pool.tick() end
+    joiner._exp = 3000                 -- the save finishes loading
+    wait_out_join(pool)
+    assert_equal(joiner._exp, 3000, "nothing paid on the strength of the placeholder")
+
+    pool.tick()
+    assert_equal(joiner._exp, 5000, "brought up from their real total once it has held")
+end)
+
 test("a player seen for the first time does not set the top either", function()
     -- Stronger than "is not paid yet": an unconfirmed reading must not drag
     -- everybody else up to it. Somebody joining a world reads before their save
