@@ -56,10 +56,14 @@ end
 -- Reading and paying are on separate keys deliberately. Paying is the one call
 -- left that could take the game down, so it must never fire as a side effect of
 -- looking.
+--
+-- It only flips a flag, but the tick reading that flag runs on the game thread
+-- and a key press does not, so the press is handed over like every other one.
 if pool and config.pause_key then
+    local later = require("later")
     bind(Key[config.pause_key],
         config.pause_key .. " pause/resume sharing",
-        pool.toggle_paused)
+        function() later.on_game_thread(pool.toggle_paused) end)
 end
 
 -- The rest inject XP (F6, F8) or walk reflected function parameters (F9), which
@@ -73,12 +77,26 @@ end
 -- up brings your pal along the way earning it yourself does.
 --
 -- F10 is left alone; UE4SS's console enabler already uses it.
+--
+-- Key presses arrive off the game thread, and every one of these touches game
+-- objects, so each is handed over to it rather than run where it lands.
 if config.debug_keys or config.probe_only then
     probing()
-    bind(Key.F6, "F6 test_grant(player 2)", function() probe.test_grant(2) end)
-    bind(Key.F7, "F7 dump_players", probe.dump_players)
-    bind(Key.F8, "F8 test_grant(player 1)", function() probe.test_grant(1) end)
-    bind(Key.F9, "F9 dump_exp_api", probe.dump_exp_api)
+    local later = require("later")
+    local function in_game(name, fn)
+        return function()
+            later.on_game_thread(function()
+                local ran, why = pcall(fn)
+                if not ran then
+                    print("[SharedXPPool] " .. name .. " failed: " .. tostring(why) .. "\n")
+                end
+            end)
+        end
+    end
+    bind(Key.F6, "F6 test_grant(player 2)", in_game("F6", function() probe.test_grant(2) end))
+    bind(Key.F7, "F7 dump_players", in_game("F7", probe.dump_players))
+    bind(Key.F8, "F8 test_grant(player 1)", in_game("F8", function() probe.test_grant(1) end))
+    bind(Key.F9, "F9 dump_exp_api", in_game("F9", probe.dump_exp_api))
 end
 
 -- Report what actually got bound rather than what was meant to be. A key that

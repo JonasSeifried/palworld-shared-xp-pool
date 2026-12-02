@@ -15,6 +15,23 @@ working tree.
 The load path differs per install route; the behaviour does not. So test
 loading on each route with one player, and test sharing once with two.
 
+## What a change needs
+
+Not every fix needs a second player. What decides it is what the change
+touches:
+
+| The change touches | Run |
+|---|---|
+| The rule -- amounts, rounding, when to pay, the join wait | the suite; the fake covers joins, leaves and deaths |
+| Logs, settings, docs, store text | the suite |
+| Reaching into the game -- finding players, reading xp, paying, threading | the suite, a solo launch that loads, and the five-minute check |
+| A Palworld or UE4SS update | the five-minute check |
+| Something large, or the first release after it | all of phase B |
+
+The five-minute check: the other player joins, one of you earns xp, the other's
+total climbs on their own screen. It is the only thing that proves a payout
+reaches a player on another machine, which nothing solo can stand in for.
+
 ## Phase A -- does it load
 
 Only one UE4SS can be installed at a time, so these are sequential. Ordered to
@@ -80,10 +97,26 @@ so it goes on whoever hosts.
    never moves.
 5. F11 -> `sharing PAUSED`, earn XP, nobody is topped up, F11 again.
 6. The player behind logs out, the other earns, they come back and are caught
-   up within seconds. No login hook is involved; it is the same rule.
+   up -- about ten seconds after they appear, not at once: a joining player's
+   reading has to hold that long first, in case it is a placeholder from a save
+   still loading. No login hook is involved; it is the same rule.
+7. The player behind dies while owed XP, and respawns. Nothing happens while
+   they are dead; they are caught up once they are back.
+8. Play for at least twenty minutes, with travel, dungeons and deaths. The game
+   must not crash, and there must be no stutter once a second -- the tick now
+   runs between frames, so any cost it has is the game's.
 
-Two lines mean an assumption about the game was wrong:
+For the session, set `config.verbose = true` on the host (it ships off). It logs
+`<name> is here with <n> xp` when a player arrives, which is what shows whether
+a join reads a placeholder first, and the arithmetic of every payout.
 
+Lines that mean an assumption about the game was wrong:
+
+- `is here with 0 xp` for somebody who is plainly not new, followed later by
+  their real total -> a join does read a placeholder first. Fine if it settles
+  inside the ten seconds; if not, raise the 10000 in `JOIN_SETTLE_TICKS`.
+- `could not schedule the next check` or `cannot run code on the game thread`
+  -> the UE4SS build lacks what the mod needs to stay off the async thread.
 - `has been paid N times without their total moving`, while XP is visibly
   moving in game -> the game applies XP more slowly than assumed. Raise
   `STUCK_AFTER` in `pool.lua`.
@@ -133,3 +166,30 @@ The pal question is still open: payouts of 2 to 25 give a pal roughly 0 to 5,
 where the old 1-XP dribbles gave it nothing. That is closer to what the README
 promises than the old behaviour was, and small enough that it was not visible
 in a session. Nobody has watched for it deliberately.
+
+### Results, v1.0.1, 2026-12-02
+
+The crash fix: every touch of a game object moved onto the game thread, and the
+player list read from a cached GameState instead of a scan of every object.
+
+**Solo first, because the crash did not need two players.** A stress build
+(since removed) paid on every frame. With the old scheduling it crashed nine
+seconds in, with the access violation the report described. With the new one it
+ran eleven minutes through deaths, respawns and teleports, and a tick cost 0.03
+ms where the first attempt at the fix cost 64 -- that attempt scanned for the
+world every second, and the scan was the once-a-second stutter.
+
+**Then two players, briefly, the host carrying the mod.** About four minutes:
+
+- The join wait held to the tick: Keddo seen at 18:36:55, first payout at
+  18:37:05. A moment before that one player read as unreadable and was skipped,
+  which is the join the wait exists for.
+- A remote player passed the new in-play check and was paid through the
+  game-thread path; the xp arrived on their screen. 7246 behind closed in
+  nineteen ticks, matching the rule exactly (7246 paid 1811, 5435 paid 1358,
+  ... 24 paid 24), then every small gap closed in one tick.
+- Pause held through 159 xp earned; resume closed it in six ticks.
+
+Not done: a rejoin after missing xp, a death while owed, and a long two-player
+session. The first two the suite covers; the long session is the solo run's to
+answer, since the crash was a threading race and not a second-player one.

@@ -30,9 +30,10 @@ config.catch_up_rate = 0.25
 -- uses it. Set to nil to bind nothing.
 config.pause_key = "F11"
 
--- Log every payout. Off gives one summary line per tick instead of one per
--- player, which matters while a large gap is closing.
-config.verbose = true
+-- Log every payout, and every player arriving. Off gives one summary line per
+-- tick instead of one per player, which matters while a large gap is closing
+-- and keeps a stranger's log readable.
+config.verbose = false
 
 -- How often to check. Nothing is measured across ticks, so this is only how
 -- quickly somebody is brought level, not an accuracy setting.

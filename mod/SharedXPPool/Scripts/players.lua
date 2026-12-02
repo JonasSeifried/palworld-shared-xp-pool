@@ -25,10 +25,101 @@ do
     end
 end
 
+-- The loaded world's game state, which holds the player list.
+--
+-- Remembered rather than looked up each tick. UEHelpers finds the world by
+-- scanning every object in the game for a PlayerController -- measured at 30
+-- ms in a world -- and a tick needed it twice. On the game thread that was a
+-- 60 ms freeze every second. The game state only changes when a world loads,
+-- and UE4SS says when that happens, so the scan is only the fallback: for a
+-- mod loaded into a world that is already running, and for anything the hook
+-- misses.
+local game_state = nil
+
+-- PalExpDatabase, found the same expensive way and remembered the same way.
+-- Declared here so a map load can forget it along with the game state.
+local database = nil
+
+-- Scans that find nothing -- the menu before a world exists, a load screen, a
+-- database not spawned yet -- back off rather than retrying every tick: each
+-- one is a full scan of every object, on the game thread.
+local BACKOFF_S = { 5, 10, 20, 40, 60 }
+
+local function backoff()
+    return { failures = 0, next_at = 0 }
+end
+
+local function may_scan(b)
+    return os.time() >= b.next_at
+end
+
+local function scan_failed(b)
+    b.failures = b.failures + 1
+    b.next_at = os.time() + BACKOFF_S[math.min(b.failures, #BACKOFF_S)]
+end
+
+local function scan_found(b)
+    b.failures, b.next_at = 0, 0
+end
+
+local state_scans, database_scans = backoff(), backoff()
+
+-- While a map is loading, the world is half torn down or half built; nothing
+-- should be read from it. Set by the LoadMap hook and cleared once the new
+-- world's game state exists. The deadline is for a build that has the one hook
+-- but not the other: being stuck "loading" forever would turn the mod off.
+local LOADING_TIMEOUT_S = 60
+local loading_until = nil
+
+local function valid(object)
+    if not object then return false end
+    local ok, is = pcall(function() return object:IsValid() end)
+    return ok and is
+end
+
+local function loading()
+    if loading_until and os.time() < loading_until then return true end
+    loading_until = nil
+    return false
+end
+
+-- Both hooks run on the game thread, and both are optional: a build without
+-- them still works through the scan.
+pcall(RegisterLoadMapPreHook, function()
+    game_state, database = nil, nil
+    loading_until = os.time() + LOADING_TIMEOUT_S
+end)
+
+pcall(RegisterInitGameStatePostHook, function(context)
+    local ok, state = pcall(function() return context:get().GameState end)
+    if ok and valid(state) then
+        game_state = state
+        scan_found(state_scans)
+        loading_until = nil
+    end
+end)
+
+local function current_game_state()
+    if loading() then return nil end
+    if valid(game_state) then return game_state end
+    game_state = nil
+
+    if not UEHelpers or not may_scan(state_scans) then return nil end
+    local ok, state = pcall(UEHelpers.GetGameStateBase)
+    if ok and valid(state) then
+        game_state = state
+        scan_found(state_scans)
+        return state
+    end
+    scan_failed(state_scans)
+    return nil
+end
+
 function players.world()
-    if not UEHelpers then return nil end
-    local ok, w = pcall(UEHelpers.GetWorld)
-    if ok and w and w:IsValid() then return w end
+    local state = current_game_state()
+    if not state then return nil end
+    local ok, w = pcall(function() return state:GetWorld() end)
+    if ok and valid(w) then return w end
     return nil
 end
 
@@ -36,30 +127,55 @@ end
 -- one has been loaded without the game being restarted -- go to the main menu,
 -- load another save, and everything remembered about the last world is wrong.
 --
--- The object's address is the only handle Unreal offers for this. Addresses do
--- get reused, so two worlds can in principle look like one; that costs a
--- missed reset, which is the direction worth being wrong in, because the other
--- one would throw away good baselines mid-session.
+-- The game state's address stands for the world: each loaded world gets its
+-- own. Addresses do get reused, so two worlds can in principle look like one;
+-- that costs a missed reset, which is the direction worth being wrong in,
+-- because the other one would throw away good baselines mid-session.
 function players.world_id()
-    local w = players.world()
-    if not w then return nil end
-    local ok, address = pcall(function() return w:GetAddress() end)
+    local state = current_game_state()
+    if not state then return nil end
+    local ok, address = pcall(function() return state:GetAddress() end)
     if ok and address then return tostring(address) end
     return nil
 end
 
--- Every player currently connected, as pawns.
-function players.connected()
-    if not UEHelpers then return {} end
+-- A pawn worth reading and paying: one a player is actually in control of.
+--
+-- IsValid alone stays true for a moment after a character dies, is replaced
+-- on respawn, or belongs to a player who is disconnecting. Paying one of
+-- those runs the game's levelling, party and pal code on a character being
+-- torn down, and a fault in there is a native crash no pcall catches. A pawn
+-- somebody is playing has a controller; one in any of those states does not.
+local function in_play(pawn)
+    if not valid(pawn) then return false end
+    local ok, playing = pcall(function()
+        if pawn.bActorIsBeingDestroyed then return false end
+        return valid(pawn.Controller)
+    end)
+    return ok and playing
+end
 
-    local ok, pawns = pcall(UEHelpers.GetAllPlayers)
-    if not (ok and pawns) then return {} end
+-- Every player currently connected and in play, as pawns.
+-- GameState.PlayerArray to PlayerState.PawnPrivate, as UEHelpers.GetAllPlayers
+-- does, minus its scan. One entry at a time, so a player state being destroyed
+-- costs only that player, not the whole tick.
+function players.connected()
+    local state = current_game_state()
+    if not state then return {} end
+
+    local ok, list = pcall(function() return state.PlayerArray end)
+    if not (ok and list) then return {} end
+    local counted, n = pcall(function() return #list end)
+    if not counted then return {} end
 
     local out = {}
-    for _, pawn in ipairs(pawns) do
-        if pawn and pawn:IsValid() then
-            out[#out + 1] = pawn
-        end
+    for i = 1, n do
+        local got, pawn = pcall(function()
+            local player_state = list[i]
+            if not valid(player_state) then return nil end
+            return player_state.PawnPrivate
+        end)
+        if got and in_play(pawn) then out[#out + 1] = pawn end
     end
     return out
 end
@@ -219,17 +335,20 @@ end
 -- top every time it is approached. The sphere-based alternative leaks by
 -- design and is not used; if this call fails, the mod shares nothing.
 
-local database = nil
 -- nil until the list-based call has been tried, then true or false for good.
 local precise_works = nil
 
 local function exp_database()
-    if database and database:IsValid() then return database end
+    if valid(database) then return database end
+    database = nil
+    if loading() or not may_scan(database_scans) then return nil end
     local ok, found = pcall(FindFirstOf, "PalExpDatabase")
-    if ok and found and found:IsValid() then
+    if ok and valid(found) then
         database = found
+        scan_found(database_scans)
         return database
     end
+    scan_failed(database_scans)
     return nil
 end
 
@@ -265,31 +384,29 @@ end
 
 local said_unverified = false
 
--- Consecutive attempts that could not find PalExpDatabase at all, and how many
--- of those is no longer "it has not spawned yet". Waiting costs a few seconds
--- at world load; not waiting would call a build broken over one early tick.
-local missing_database = 0
+-- How many scans in a row that found no PalExpDatabase is no longer "it has
+-- not spawned yet". Counted in scans, not ticks: the scans back off, so five of
+-- them span over a minute of a world being loaded, and a build is not called
+-- broken over one early tick.
 local MISSING_DATABASE_LIMIT = 5
 
 function players.grant(character, amount)
-    if not (character and character:IsValid()) then return false end
+    if not in_play(character) then return false end
     if not amount or amount <= 0 then return false end
     if precise_works == false then return false end
 
     local outcome = grant_by_list(character, amount)
     if outcome == "unavailable" then
-        missing_database = missing_database + 1
-        if missing_database == MISSING_DATABASE_LIMIT and precise_works == nil then
+        if database_scans.failures >= MISSING_DATABASE_LIMIT and precise_works == nil then
             precise_works = false
             print(string.format(
-                "[SharedXPPool] PalExpDatabase was not found in %d attempts, so there"
+                "[SharedXPPool] PalExpDatabase was not found in %d scans, so there"
                 .. " is nothing to pay anybody through -- and no safe fallback,"
                 .. " because a payout that reaches bystanders would make the pool"
-                .. " chase a moving target\n", missing_database))
+                .. " chase a moving target\n", database_scans.failures))
         end
         return false
     end
-    missing_database = 0
 
     if outcome == "paid" then
         if precise_works == nil then

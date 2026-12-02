@@ -7,7 +7,7 @@ local real_print = print
 
 local passed, failed = 0, 0
 
-local MODULES = { "probe", "players", "config", "pool", "UEHelpers" }
+local MODULES = { "probe", "players", "config", "pool", "later", "UEHelpers" }
 
 local function forget()
     for _, name in ipairs(MODULES) do package.loaded[name] = nil end
@@ -73,10 +73,17 @@ local function spread(state)
     return high - low
 end
 
--- Two ticks of nothing happening: the first sighting of each player, then a
--- tick where they are trusted. Most tests want to start from there.
+-- The ticks a newly seen player is watched for before being trusted: their
+-- reading has to hold that long, in case it is a placeholder from a save that
+-- is still loading. The next tick after these is the first that trusts them.
+local function wait_out_join(pool)
+    for _ = 1, pool.JOIN_SETTLE_TICKS do pool.tick() end
+end
+
+-- Everybody seen, trusted, and the first paying tick run. Most tests want to
+-- start from there.
 local function settle(pool)
-    pool.tick()
+    wait_out_join(pool)
     pool.tick()
 end
 
@@ -89,8 +96,8 @@ test("everybody is brought up to the highest total", function()
     state.players[1]._exp, state.players[2]._exp, state.players[3]._exp = 0, 500, 1000
     local pool = load_pool({ catch_up_rate = 1.0 })
 
-    pool.tick()   -- first sighting, nobody trusted yet
-    assert_equal(#state.grants, 0, "nothing on the tick they are first seen")
+    wait_out_join(pool)   -- nobody trusted yet
+    assert_equal(#state.grants, 0, "nothing while they are first being watched")
 
     pool.tick()
 
@@ -254,11 +261,11 @@ test("a player is not paid on the first tick they are seen", function()
     settle(pool)
 
     local joiner = fake.add_player("Joiner", 0, 1)
-    pool.tick()
-    assert_equal(joiner._exp, 0, "nothing on the tick they appear")
+    wait_out_join(pool)
+    assert_equal(joiner._exp, 0, "nothing while their reading might still be a placeholder")
 
     pool.tick()
-    assert_equal(joiner._exp, 5000, "brought up on the next one")
+    assert_equal(joiner._exp, 5000, "brought up once it has held")
 end)
 
 test("a player seen for the first time does not set the top either", function()
@@ -271,7 +278,7 @@ test("a player seen for the first time does not set the top either", function()
     settle(pool)
 
     fake.add_player("Joiner", 50000, 20)
-    pool.tick()
+    wait_out_join(pool)
 
     assert_equal(state.players[1]._exp, 1000, "P1 was not pulled up by an unconfirmed reading")
     assert_equal(state.players[2]._exp, 1000, "nor P2")
@@ -473,7 +480,12 @@ test("nothing is shared if the precise payout does not work", function()
     state.precise_available = false
     local pool = load_pool({ catch_up_rate = 1.0 })
 
-    for _ = 1, 10 do pool.tick() end
+    -- The database scans back off, so giving up takes about a minute and a
+    -- half of the clock rather than a number of ticks.
+    for _ = 1, 30 do
+        pool.tick()
+        fake.advance(10)
+    end
 
     assert_equal(state.players[1]._exp, 0, "nobody was paid")
     assert_equal(state.sphere_calls, 0, "and the leaky call was not reached for")
@@ -523,7 +535,7 @@ test("players are tracked by identity, not by list position", function()
     local state = fake.reset({ "P1", "P2" })
     state.players[2]._exp = 1000
     local pool = load_pool({ catch_up_rate = 1.0 })
-    pool.tick()
+    wait_out_join(pool)
 
     state.players[1], state.players[2] = state.players[2], state.players[1]
     pool.tick()
@@ -580,13 +592,18 @@ test("the pause key stops payouts", function()
     load_main({ catch_up_rate = 1.0 })
     local pool = require("pool")
 
+    -- The press is handed to the game thread, so it takes effect once that
+    -- runs, not inside the key handler.
     state.keybinds[11]()
+    fake.run_delayed()
     assert_equal(pool.is_paused(), true, "paused")
 
-    for _ = 1, 10 do pool.tick() end
+    -- Long enough for both players to be trusted: reading carries on.
+    for _ = 1, pool.JOIN_SETTLE_TICKS + 5 do pool.tick() end
     assert_equal(#state.grants, 0, "nobody paid while paused")
 
     state.keybinds[11]()
+    fake.run_delayed()
     assert_equal(pool.is_paused(), false, "resumed")
 
     pool.tick()
@@ -602,6 +619,230 @@ test("watching still works while sharing is paused", function()
 
     assert_equal(said(state, "P1 42"), true, "totals reported")
     assert_equal(#state.grants, 0, "and still paying nobody")
+end)
+
+-- ------------------------------------------------------------------ threads
+
+-- "Crashes every 3-15 minutes": the tick ran on ExecuteWithDelay's async
+-- thread, racing the game for every object it touched. Random, rare, fatal,
+-- and invisible to pcall -- so the only defence is never touching the game
+-- from there.
+
+local function run_ticks(state, n)
+    for _ = 1, n do fake.run_delayed() end
+end
+
+test("the scheduled tick runs on the game thread", function()
+    local state = fake.reset({ "P1", "P2" })
+    state.players[2]._exp = 1000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    pool.start()
+    run_ticks(state, pool.JOIN_SETTLE_TICKS + 2)
+
+    assert_equal(state.players[1]._exp, 1000, "the scheduled tick paid")
+    assert_equal(state.off_thread_access, nil, "and touched nothing off the game thread")
+end)
+
+test("an older UE4SS still hands the tick to the game thread", function()
+    local state = fake.reset({ "P1", "P2" })
+    state.players[2]._exp = 1000
+    fake.without("ExecuteInGameThreadWithDelay")
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    pool.start()
+    -- One drain for the delay, one for the hand-over, per tick.
+    run_ticks(state, 2 * (pool.JOIN_SETTLE_TICKS + 2))
+    fake.install()
+
+    assert_equal(state.players[1]._exp, 1000, "the scheduled tick paid")
+    assert_equal(state.off_thread_access, nil, "and touched nothing off the game thread")
+end)
+
+test("the debug keys do their work on the game thread", function()
+    local state = fake.reset({ "P1", "P2" })
+    load_main({ debug_keys = true })
+
+    for _, key in ipairs({ 6, 7, 8, 9 }) do state.keybinds[key]() end
+    run_ticks(state, 3)
+
+    assert_equal(#state.grants > 0, true, "F6/F8 paid somebody")
+    assert_equal(state.off_thread_access, nil, "and touched nothing off the game thread")
+end)
+
+-- -------------------------------------------------------------- frame cost
+
+-- Moving the tick onto the game thread made its cost the game's: finding the
+-- world scans every object, 30 ms in a world, twice a tick -- a visible
+-- freeze every second. The world is remembered instead.
+
+test("the world is scanned for once, not every tick", function()
+    local state = fake.reset({ "P1", "P2" })
+    state.players[2]._exp = 1000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    for _ = 1, 60 do pool.tick() end
+
+    assert_equal(state.players[1]._exp, 1000, "sharing still works")
+    assert_equal(state.scans, 1, "one scan in sixty ticks")
+end)
+
+test("a newly loaded world comes from the hook, without a scan", function()
+    local state = fake.reset({ "P1", "P2" })
+    state.players[1]._exp, state.players[2]._exp = 500000, 500000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    settle(pool)
+
+    state.world_id = 0x9001
+    state.init_game_state_hook({ get = function() return { GameState = fake.game_state() } end })
+    state.players[1]._exp, state.players[2]._exp = 100, 900
+    settle(pool)
+
+    assert_equal(said(state, "a different world is loaded"), true, "the swap was noticed")
+    assert_equal(state.players[1]._exp, 900, "the new world is shared")
+    assert_equal(state.scans, 1, "and no second scan was needed")
+end)
+
+test("between worlds it does not scan every tick either", function()
+    local state = fake.reset({ "P1" })
+    state.no_game_state = true
+    local pool = load_pool()
+    for _ = 1, 60 do pool.tick() end
+
+    assert_equal(state.scans, 1, "one failed scan, then a cooldown")
+end)
+
+-- ------------------------------------------------- players coming and going
+
+test("a character nobody is controlling is neither read nor paid", function()
+    -- Dead, being replaced on respawn, or a player disconnecting: the pawn
+    -- is still IsValid for a moment, and paying it runs the game's levelling
+    -- code on a character being torn down -- a native crash, not an error.
+    local state = fake.reset({ "P1", "P2" })
+    state.players[2]._exp = 1000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    wait_out_join(pool)
+
+    state.players[1].Controller = nil
+    for _ = 1, 5 do pool.tick() end
+    assert_equal(#state.grants, 0, "not paid while nobody controls them")
+
+    state.players[1].Controller = { IsValid = function() return true end }
+    wait_out_join(pool)
+    pool.tick()
+    assert_equal(state.players[1]._exp, 1000, "and paid once they are back in play")
+end)
+
+test("a character being destroyed is not paid", function()
+    local state = fake.reset({ "P1", "P2" })
+    state.players[2]._exp = 1000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    wait_out_join(pool)
+
+    state.players[1].bActorIsBeingDestroyed = true
+    for _ = 1, 5 do pool.tick() end
+    assert_equal(#state.grants, 0, "not paid")
+end)
+
+test("one broken entry in the player list costs only that entry", function()
+    local state = fake.reset({ "P1", "P2" })
+    state.players[2]._exp = 1000
+    state.broken_entry = true
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    settle(pool)
+
+    assert_equal(state.players[1]._exp, 1000, "everybody else is still shared with")
+end)
+
+test("a player who rejoins is watched from scratch", function()
+    -- Rejoining loads their save again, placeholder and all, so a count
+    -- from before they left must not vouch for the new reading.
+    local state = fake.reset({ "P1", "P2", "P3" })
+    state.players[1]._exp = 5000
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    settle(pool)
+
+    local p2 = table.remove(state.players, 2)
+    pool.tick()
+    p2._exp = 0                -- back, reading a placeholder
+    table.insert(state.players, p2)
+    pool.tick()
+
+    assert_equal(p2._exp, 0, "not paid on the tick they return")
+end)
+
+test("alone, nobody is read at all", function()
+    -- A host on their own is the most common way to play, and there is
+    -- nobody to share with.
+    local state = fake.reset({ "P1" })
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    for _ = 1, 30 do pool.tick() end
+
+    assert_equal(state.exp_reads, 0, "no XP readings while alone")
+end)
+
+test("nothing is read while a map is loading", function()
+    local state = fake.reset({ "P1", "P2" })
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    settle(pool)
+    local reads = state.exp_reads
+
+    state.load_map_hook()
+    for _ = 1, 10 do pool.tick() end
+    assert_equal(state.exp_reads, reads, "no readings during the load")
+
+    state.init_game_state_hook({ get = function() return { GameState = fake.game_state() } end })
+    pool.tick()
+    assert_equal(state.exp_reads > reads, true, "and reading resumes once the world is up")
+end)
+
+test("a load that never reports finishing does not switch the mod off", function()
+    -- A build with the LoadMap hook but not the InitGameState one would
+    -- otherwise be stuck "loading" forever.
+    local state = fake.reset({ "P1", "P2" })
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    settle(pool)
+    local reads = state.exp_reads
+
+    state.load_map_hook()
+    fake.advance(120)
+    pool.tick()
+    assert_equal(state.exp_reads > reads, true, "reading resumed after the timeout")
+end)
+
+test("scans that find nothing back off", function()
+    local state = fake.reset({ "P1" })
+    state.no_game_state = true
+    local pool = load_pool()
+
+    -- Ten minutes of ticks, one a second.
+    for _ = 1, 600 do
+        pool.tick()
+        fake.advance(1)
+    end
+    assert_equal(state.scans <= 14, true,
+        "a scan a minute at most once it has backed off (" .. state.scans .. ")")
+end)
+
+test("without any way onto the game thread the mod refuses to run", function()
+    local state = fake.reset({ "P1", "P2" })
+    fake.without("ExecuteInGameThreadWithDelay", "ExecuteInGameThread")
+    local pool = load_pool({ catch_up_rate = 1.0 })
+    local started = pool.start()
+    run_ticks(state, 5)
+    fake.install()
+
+    assert_equal(started, false, "it did not start")
+    assert_equal(#state.delayed, 0, "nothing was scheduled off the game thread")
+    assert_equal(said(state, "Update UE4SS"), true, "and it said why")
+end)
+
+test("a failure to schedule the next tick is reported, not silent", function()
+    local state = fake.reset({ "P1", "P2" })
+    local pool = load_pool()
+    pool.start()
+    _G.ExecuteInGameThreadWithDelay = function() error("boom") end
+    fake.run_delayed()
+    fake.install()
+
+    assert_equal(said(state, "sharing has stopped"), true, "the stop was logged")
 end)
 
 -- --------------------------------------------------------------------- keys
@@ -690,6 +931,10 @@ test("the shipped config arms nothing that changes a world on its own", function
     assert_equal(config.watch_totals, false, "watch_totals")
     assert_equal(config.probe_only, false, "probe_only")
     assert_equal(config.test_grant_amount, 1, "test_grant_amount")
+    -- One line per player per payout fills a stranger's log for nothing.
+    assert_equal(config.verbose, false, "verbose")
+    -- The local stress harness pays real XP every tick. It must never ship.
+    assert_equal(config.stress or false, false, "stress")
 end)
 
 -- -------------------------------------------------------------------- probe
@@ -719,7 +964,7 @@ test("no format string uses a numeric flag on %s", function()
     -- validation after 5.4.2, and UE4SS ships a newer one than this suite runs
     -- on. So the running test could not catch it and a static check has to.
     -- Only "-" and a width are legal on %s and %q.
-    local files = { "config", "main", "players", "pool", "probe" }
+    local files = { "config", "main", "players", "pool", "probe", "later" }
 
     for _, name in ipairs(files) do
         local path = "mod/SharedXPPool/Scripts/" .. name .. ".lua"

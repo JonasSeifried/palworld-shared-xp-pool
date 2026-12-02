@@ -147,6 +147,7 @@ end
 function probe.test_grant(which)
     local players = require("players")
     local config = require("config")
+    local later = require("later")
 
     which = which or 1
     local amount = config.test_grant_amount or 1
@@ -205,7 +206,7 @@ function probe.test_grant(which)
     -- ticks on its own schedule -- so the interesting part, whether a player
     -- topped up by the pool brings their pal along, has not happened. Look
     -- again once it has, measuring from the same baseline.
-    ExecuteWithDelay(config.poll_interval_ms + 500, function()
+    later.after(config.poll_interval_ms + 500, function()
         local ok, err = pcall(function()
             log("---- after the pool ticked ----")
             for i, character in ipairs(list) do

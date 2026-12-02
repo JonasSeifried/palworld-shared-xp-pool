@@ -54,7 +54,7 @@ config.catch_up_rate = 0.25   -- a quarter of the gap each second
 
 A fraction rather than a number of XP, because an amount that is sensible at level 10 -- where a level costs 1,900 XP -- is a rounding error at level 60, where it costs 670,000.
 
-Set [i]config.verbose = false[/i] for one summary line per tick instead of one line per player.
+Set [i]config.verbose = true[/i] for one line per player per payout instead of one summary line per tick.
 
 [line]
 
@@ -69,7 +69,7 @@ It is built to be safe to leave running on a world you care about:
 [list]
 [*]Payouts name their recipient. Nothing is forwarded to bystanders, so the target never moves while it is being approached.
 [*]A reading the game could not have produced -- one that went backwards, or one in the billions -- is refused, and never becomes the baseline the next reading is judged against.
-[*]Nobody is paid on the first tick they are seen, in case the number is still settling.
+[*]Nobody is paid until their XP reading has held for about ten seconds, in case their save is still loading.
 [*]Payouts are watched landing. If XP stops moving, it stops paying and says so in the log rather than paying into the void.
 [*]XP is added through the game's own function, so level-ups, the UI and replication all happen normally. It never writes a level.
 [/list]

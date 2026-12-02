@@ -80,8 +80,8 @@ most people touch:
   config.catch_up_rate = 0.25   -- a quarter of the gap per second
                                 -- 1.0 is instant, 0 is off
 
-Set config.verbose = false if you would rather have one summary line per tick
-than one line per player.
+Set config.verbose = true if you would rather have one line per player per
+payout than one summary line per tick.
 
 Edit the copy in the folder your UE4SS actually reads. Editing one of the other
 two changes nothing, which is confusing enough to be worth saying twice.

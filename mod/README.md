@@ -114,8 +114,9 @@ definition; and no real total is in the billions, so one that is has been
 mangled on its way out of the engine. Both are refused, and a refused reading
 never becomes the new baseline -- otherwise the same bad reading is believed one
 tick later and the player is paid the whole pool on top of what they already
-have. Nobody is paid on the first tick they are seen, either, in case the number
-is still settling. Baselines belong to the loaded world and are dropped when a
+have. Nobody is paid, or sets the top, until their reading has held for about
+ten seconds: a player who has just joined can read a placeholder until their
+save finishes loading. Baselines belong to the loaded world and are dropped when a
 different one is loaded.
 
 **Evidence that payouts are landing.** After paying somebody, the next reading
@@ -141,7 +142,10 @@ and no second player needed. The ones worth having:
 - it settles after one gap and stays settled
 - a bad reading is refused the *second* time it is read as well as the first
 - a reading past anything the game can produce is refused
-- a player is not paid on the first tick they are seen, and does not set the top
+- a player is not paid until their reading has held for about ten seconds, and
+  does not set the top before then; somebody who leaves and rejoins starts over
+- a character nobody is controlling (dead, respawning, disconnecting) is
+  neither read nor paid
 - an unreadable player is skipped, and does not set the top
 - a payout that cannot be read back does not switch sharing off for the session
 - paying somebody whose total never moves stops, and resumes when it moves
@@ -173,6 +177,7 @@ anything is paid. Pause first, or the mod's own payouts are in the readings.
 | `Scripts/pool.lua` | the rule |
 | `Scripts/players.lua` | finding players, reading their XP, paying them |
 | `Scripts/probe.lua` | discovery: the hooks, the F7 dump, the F9 signatures |
+| `Scripts/later.lua` | scheduling on the game thread -- off it, the game crashes every few minutes |
 | `INSTALL.txt` | what ships in the zip, for somebody who has only the zip |
 | `nexus-description.bbcode` | the Nexus page, kept here so it is reviewed like the rest |
 | `steam-workshop-description.bbcode` | the Steam Workshop page, in Steam's BBCode dialect |
@@ -183,10 +188,21 @@ anything is paid. Pause first, or the mod's own payouts are in the readings.
 
 `probe.lua` is a third of the mod's code and none of it runs in a normal
 session, so it is not loaded unless `debug_keys` or `probe_only` is set. Of the
-701 lines of code here, 233 are that file; the mod proper is 468, of which 217
-is reaching into Palworld through UE4SS reflection and 192 is the rule itself.
+854 lines of code here, 234 are that file; the mod proper is 620, of which 287
+is reaching into Palworld through UE4SS reflection, 233 is the rule itself and
+29 is getting onto the game thread.
 
-`players.lua` enumerates through `UEHelpers.GetAllPlayers`. Not
+Everything that touches the game runs on the game thread (`later.lua`). The
+first version ticked on `ExecuteWithDelay`, which runs on UE4SS's async thread,
+and crashed the game every few minutes -- in a stress test, nine seconds into
+paying. On the game thread the tick's cost is the game's, so `players.lua`
+remembers the world's game state instead of scanning every object for it each
+tick (the scan measured 30 ms, twice a tick: a freeze every second). UE4SS's
+InitGameState and LoadMap hooks say when that changes; nothing is read while a
+map loads, and alone in a world nothing is read at all.
+
+`players.lua` enumerates the way `UEHelpers.GetAllPlayers` does, from
+`GameState.PlayerArray`. Not
 `FindAllOf("PalPlayerState")`, which returns nothing at all on some builds --
 and fails silently, so every loop over it matches nobody and the mod looks
 simply broken; and not `PalUtility`, which crashed the game outright. It tries

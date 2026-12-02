@@ -6,6 +6,16 @@ local fake = {}
 
 local state
 
+-- UE4SS runs ExecuteWithDelay callbacks and key presses on its own async
+-- thread, and a game object touched from there races the game: freed memory,
+-- an access violation, a crash every few minutes that no pcall catches. Here
+-- the touch is recorded instead, so a test can assert it never happens.
+local function touch(what)
+    if not state.game_thread and not state.off_thread_access then
+        state.off_thread_access = what .. " touched off the game thread"
+    end
+end
+
 -- The mod tries several ways to reach a character's individual parameter,
 -- because which one is reachable from Lua is build-dependent. The fake
 -- implements only the second, so the tests exercise the fall-through rather
@@ -13,7 +23,11 @@ local state
 local function make_parameter(player)
     return {
         IsValid = function() return true end,
-        GetExp = function() return player._exp end,
+        GetExp = function()
+            touch("GetExp")
+            state.exp_reads = state.exp_reads + 1
+            return player._exp
+        end,
         GetLevel = function() return player._level end,
     }
 end
@@ -45,7 +59,21 @@ function fake.reset(player_names)
         -- to the menu and loading a different save without restarting.
         world_id = 0x9000,
         sphere_calls = 0,
-        delayed = {},
+        delayed = {},    -- { callback, game_thread }
+        -- Tests that call pool.tick directly stand in for the game thread.
+        game_thread = true,
+        off_thread_access = nil,
+        -- World scans the mod has made, and whether there is a world to find.
+        -- The clock the mod's backoffs read, in seconds. fake.advance moves it.
+        clock = 1000000,
+        scans = 0,
+        -- XP readings taken, for holding the mod to not reading when alone.
+        exp_reads = 0,
+        -- Put a player state in the list that raises when touched, as one
+        -- being destroyed mid-read can.
+        broken_entry = false,
+        no_game_state = false,
+        init_game_state_hook = nil,
     }
 
     for i, name in ipairs(player_names or {}) do
@@ -65,6 +93,11 @@ function fake.add_player(name, exp, level)
         _index = index,
         IsValid = function() return true end,
         GetAddress = function(self) return 0x1000 + self._index end,
+        -- In play: possessed by a controller. Set to nil to model a character
+        -- that has died, is being replaced on respawn, or whose player is
+        -- leaving -- still IsValid, and not safe to pay.
+        Controller = { IsValid = function() return true end },
+        bActorIsBeingDestroyed = false,
         -- Distinct positions: the real grant resolves a recipient by
         -- overlapping a sphere at a point. Set _x to place players a chosen
         -- distance apart.
@@ -91,12 +124,28 @@ end
 
 function fake.state() return state end
 
--- Run whatever ExecuteWithDelay has queued so far, once each.
+-- Run whatever has been queued so far, once each, on the thread it was queued
+-- for.
 function fake.run_delayed()
     local queued = state.delayed
     state.delayed = {}
-    for _, callback in ipairs(queued) do callback() end
+    for _, entry in ipairs(queued) do
+        local was = state.game_thread
+        state.game_thread = entry.game_thread
+        entry.callback()
+        state.game_thread = was
+    end
     return #queued
+end
+
+-- Let time pass, for the scan backoffs.
+function fake.advance(seconds)
+    state.clock = state.clock + seconds
+end
+
+-- Remove the game-thread scheduling functions, to model an older UE4SS.
+function fake.without(...)
+    for _, name in ipairs({ ... }) do _G[name] = nil end
 end
 
 function fake.param(value)
@@ -151,6 +200,7 @@ local exp_database = {
     IsValid = function() return true end,
     GetFullName = function() return "BP_PalExpDatabase_C /Engine/Transient.fake" end,
     AddExpValue_forPlayerParty_Server = function(_, amount, gift_list, _)
+        touch("AddExpValue_forPlayerParty_Server")
         for _, character in ipairs(gift_list) do
             if state.grants_land then character._exp = character._exp + amount end
             state.grants[#state.grants + 1] = { character = character, amount = amount }
@@ -161,22 +211,48 @@ local exp_database = {
 -- UEHelpers ships with UE4SS and the mod requires it by name. Standing it up
 -- through package.preload means the mod's own require finds it, rather than the
 -- test reaching inside the mod to inject anything.
+-- The loaded world's game state. It belongs to the world that was loaded when
+-- it was made: change state.world_id to model loading another world, and the
+-- old one stops being valid, as a destroyed actor does in game.
+function fake.game_state()
+    local world = state.world_id
+    local game_state = {
+        IsValid = function() return state.world_id == world end,
+        -- The pool tells one world from another by address.
+        GetAddress = function() return world end,
+        GetWorld = function()
+            touch("GetWorld")
+            return { IsValid = function() return state.world_id == world end }
+        end,
+    }
+    -- Read fresh each time, so players added later show up as they do in game.
+    return setmetatable(game_state, {
+        __index = function(_, key)
+            if key ~= "PlayerArray" then return nil end
+            touch("PlayerArray")
+            local list = {}
+            if state.broken_entry then
+                list[1] = setmetatable({}, { __index = function() error("destroyed") end })
+            end
+            for _, p in ipairs(state.players) do
+                list[#list + 1] = { IsValid = function() return true end, PawnPrivate = p }
+            end
+            return list
+        end,
+    })
+end
+
 local function install_uehelpers()
     package.loaded["UEHelpers"] = nil
     package.preload["UEHelpers"] = function()
         return {
-            GetWorld = function()
-                return {
-                    IsValid = function() return true end,
-                    -- The pool tells one world from another by address, so the
-                    -- fake has to have one that a test can change.
-                    GetAddress = function() return state.world_id end,
-                }
-            end,
-            GetAllPlayers = function()
-                local pawns = {}
-                for i, p in ipairs(state.players) do pawns[i] = p end
-                return pawns
+            -- The expensive one in game: a scan of every object. Counted, so a
+            -- test can hold the mod to not doing it every tick.
+            GetGameStateBase = function()
+                touch("GetGameStateBase")
+                state.scans = state.scans + 1
+                if state.no_game_state then return { IsValid = function() return false end } end
+                return fake.game_state()
             end,
         }
     end
@@ -269,14 +345,37 @@ function fake.install()
 
     _G.FindAllOf = function() return nil end
     _G.RegisterHook = function(path, callback) state.hooks[path] = callback return 1, 2 end
-    _G.RegisterKeyBind = function(key, handler) state.keybinds[key] = handler end
+    -- A key press arrives on the async thread, like ExecuteWithDelay.
+    _G.RegisterKeyBind = function(key, handler)
+        state.keybinds[key] = function(...)
+            local was = state.game_thread
+            state.game_thread = false
+            handler(...)
+            state.game_thread = was
+        end
+    end
     -- Queue rather than run. Running immediately would send the pool's
     -- self-rescheduling loop straight into a stack overflow, and never running
     -- would leave the probe's delayed reading untested. fake.run_delayed drains
     -- what is queued at that moment, so a callback that queues another one does
     -- not loop.
+    -- The mod times its backoffs with os.time. A fake clock, so a test can
+    -- let a minute pass without waiting one.
+    os.time = function() return state.clock end
+    _G.RegisterLoadMapPreHook = function(callback)
+        state.load_map_hook = callback
+    end
+    _G.RegisterInitGameStatePostHook = function(callback)
+        state.init_game_state_hook = callback
+    end
     _G.ExecuteWithDelay = function(_, callback)
-        state.delayed[#state.delayed + 1] = callback
+        state.delayed[#state.delayed + 1] = { callback = callback, game_thread = false }
+    end
+    _G.ExecuteInGameThreadWithDelay = function(_, callback)
+        state.delayed[#state.delayed + 1] = { callback = callback, game_thread = true }
+    end
+    _G.ExecuteInGameThread = function(callback)
+        state.delayed[#state.delayed + 1] = { callback = callback, game_thread = true }
     end
     -- Distinct values, so a test can tell the keys apart rather than watching
     -- them overwrite each other at index 0.

@@ -16,6 +16,7 @@
 
 local config = require("config")
 local players = require("players")
+local later = require("later")
 
 local pool = {}
 
@@ -46,13 +47,24 @@ local refusals = {}
 -- that has not moved }. Cleared the moment it does move.
 local landing = {}
 
+-- key -> consecutive ticks their reading has been accepted while connected.
+--
+-- A player who has just joined can read 0, or some placeholder, until their
+-- save finishes loading. Trusted too early, that placeholder is a gap the pool
+-- pays into, and when the real total arrives that XP is either overwritten or
+-- stacked on top of it. Two readings -- what this used to wait for -- is one
+-- second, which a slow join outlasts easily. About ten seconds does not.
+local sightings = {}
+local JOIN_SETTLE_TICKS = math.max(2,
+    math.ceil(10000 / math.max(1, config.poll_interval_ms or 1000)))
+
 local running, paused, refused = false, false, false
 local last_unreadable = 0
 local world = nil
 
 -- Everything above is true of one loaded world and nothing else.
 local function forget()
-    last_seen, refusals, landing = {}, {}, {}
+    last_seen, refusals, landing, sightings = {}, {}, {}, {}
     refused, last_unreadable = false, 0
 end
 
@@ -106,11 +118,13 @@ end
 -- otherwise ignored -- they neither set the top nor receive anything.
 local function read(connected)
     local seen, unreadable = {}, 0
+    local present = {}
 
     for _, character in ipairs(connected) do
         local key = players.key(character)
         local total = key and players.exp(character) or nil
         local trusted = false
+        if key then present[key] = true end
 
         if not total then
             unreadable = unreadable + 1
@@ -122,8 +136,16 @@ local function read(connected)
                 "read %s xp, below the %s seen before -- XP does not go down",
                 tostring(total), tostring(last_seen[key])))
         else
-            -- Not on the first sighting: the number may still be settling.
-            trusted = last_seen[key] ~= nil
+            -- Not until the reading has held for a while: see JOIN_SETTLE_TICKS.
+            local n = (sightings[key] or 0) + 1
+            sightings[key] = n
+            if n == 1 and config.verbose then
+                print(string.format(
+                    "[SharedXPPool] %s is here with %s xp -- sharing with them once"
+                    .. " that has held for %d ticks\n",
+                    players.name(character), tostring(total), JOIN_SETTLE_TICKS))
+            end
+            trusted = n > JOIN_SETTLE_TICKS
             last_seen[key] = total
             refusals[key] = nil
         end
@@ -131,6 +153,12 @@ local function read(connected)
         seen[#seen + 1] = {
             key = key, character = character, total = total, trusted = trusted,
         }
+    end
+
+    -- Somebody who left starts over when they come back: rejoining loads
+    -- their save again, placeholder and all.
+    for key in pairs(sightings) do
+        if not present[key] then sightings[key] = nil end
     end
 
     return seen, unreadable
@@ -239,6 +267,16 @@ local function tick()
     local connected = players.connected()
     if #connected == 0 then return end
 
+    -- Alone, there is nobody to share with, and the most common way to play is
+    -- a host on their own. Reading them every second anyway is game-object
+    -- access for nothing. Nothing is lost by skipping it: XP only goes up, so
+    -- the baseline stays safe, and whoever joins next is watched from scratch,
+    -- the host included, so a stale count can never vouch for a rejoin.
+    if #connected < 2 and not config.watch_totals then
+        sightings = {}
+        return
+    end
+
     local seen, unreadable = read(connected)
 
     -- Somebody unreadable is left alone rather than guessed at. The next tick
@@ -296,19 +334,35 @@ local function tick()
     end
 end
 
-local function schedule()
-    ExecuteWithDelay(config.poll_interval_ms, function()
-        if not running then return end
+local schedule
 
-        -- Never let a bad tick kill the loop; a mod that stops silently is
-        -- worse than one that logs and carries on.
-        local ok, err = pcall(tick)
-        if not ok then
-            print("[SharedXPPool] tick failed: " .. tostring(err) .. "\n")
-        end
+local function run()
+    if not running then return end
 
-        schedule()
-    end)
+    -- Never let a bad tick kill the loop; a mod that stops silently is
+    -- worse than one that logs and carries on.
+    local ok, err = pcall(tick)
+    if not ok then
+        print("[SharedXPPool] tick failed: " .. tostring(err) .. "\n")
+    end
+
+    schedule()
+end
+
+-- On the game thread, never ExecuteWithDelay's async one: see later.lua for the
+-- crash that cost. Each check schedules the next only once it has finished, so
+-- a long load screen delays checks rather than piling them up.
+--
+-- Outside the tick's pcall, so a failure here would end the loop without a
+-- word; it gets its own, and says so if the loop has stopped.
+schedule = function()
+    local ok, scheduled = pcall(later.after, config.poll_interval_ms, run)
+    if ok and scheduled then return true end
+    running = false
+    print("[SharedXPPool] could not schedule the next check"
+        .. (ok and "" or (": " .. tostring(scheduled)))
+        .. " -- sharing has stopped\n")
+    return false
 end
 
 -- Pausing stops payouts, not reading. Nothing accumulates while paused, because
@@ -330,13 +384,20 @@ function pool.is_paused()
 end
 
 function pool.start()
+    -- later says why when it cannot; there is nothing safe to do instead.
+    if not later.available() then
+        later.on_game_thread(function() end)
+        return false
+    end
     running = true
-    schedule()
+    if not schedule() then return false end
     print(string.format("[SharedXPPool] sharing active, checking every %d ms\n",
         config.poll_interval_ms))
+    return true
 end
 
 -- Exposed for the tests, which drive ticks directly instead of waiting.
 pool.tick = tick
+pool.JOIN_SETTLE_TICKS = JOIN_SETTLE_TICKS
 
 return pool
